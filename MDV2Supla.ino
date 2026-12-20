@@ -31,6 +31,7 @@
 #include <freertos/task.h>
 #include <time.h>
 
+#include "AcConfig.h"
 #include "AcMapping.h"
 #include "MideaAcClient.h"
 #include "secrets.h"  // AC_IP, AC_PORT, AC_ID, AC_TOKEN_HEX, AC_KEY_HEX
@@ -99,6 +100,7 @@ static void acTask(void *) {
     AcCmd c;
     bool have = false;
     xSemaphoreTake(gMutex, portMAX_DELAY);
+    const bool online = gOnline;
     if (gCmd.pending) {
       c = gCmd;
       gCmd.pending = false;
@@ -108,8 +110,8 @@ static void acTask(void *) {
 
     if (have) {
       bool ok = false;
-      if (!gAc.state.valid) gAc.refresh();
-      if (gAc.state.valid) {
+      // Po utracie łączności najpierw pobierz zmiany wprowadzone pilotem.
+      if (online || gAc.refresh()) {
         midea::AcState d = gAc.state;
         if (c.hasPower) d.power_on = c.power;
         if (c.hasMode) d.mode = c.mode;
@@ -151,10 +153,10 @@ static void readSupla(int &mode, int &heat, int &cool) {
 }
 
 // SUPLA -> klimatyzator
-static void pushToAc(int mode, int heat, int cool, const midea::AcState &ac, bool inflight) {
+static void pushToAc(int mode, int heat, int cool, const midea::AcState &ac, bool force) {
   AcCmd c;
   if (mode == SUPLA_HVAC_MODE_OFF) {
-    if (!ac.power_on && !inflight) return;  // już wyłączony
+    if (!ac.power_on && !force) return;  // już wyłączony
     c.hasPower = true;
     c.power = false;
   } else {
@@ -162,8 +164,8 @@ static void pushToAc(int mode, int heat, int cool, const midea::AcState &ac, boo
     if (!acmap::suplaToAcMode(mode, am)) return;  // NOT_SET / komendy - ignoruj
     float t = 0;
     bool hasT = acmap::suplaTargetForAc(mode, heat, cool, t);
-    // Wysyłamy tylko, jeśli coś się faktycznie różni (albo poprzednia komenda jeszcze trwa)
-    bool differs = inflight || !ac.power_on || ac.mode != am || (hasT && fabsf(ac.target_temperature - t) > 0.01f);
+    // Wysyłamy tylko, jeśli coś się faktycznie różni lub stan może być nieaktualny
+    bool differs = force || !ac.power_on || ac.mode != am || (hasT && fabsf(ac.target_temperature - t) > 0.01f);
     if (!differs) return;
     c.hasPower = true;
     c.power = true;
@@ -174,7 +176,8 @@ static void pushToAc(int mode, int heat, int cool, const midea::AcState &ac, boo
       c.temp = t;
     }
   }
-  c.id = ++gQueuedId;
+  if (++gQueuedId == 0) ++gQueuedId;  // 0 oznacza odczyt bez komendy
+  c.id = gQueuedId;
   gQueuedAtMs = millis();
   queueCommand(c);
   Serial.printf("[sync] SUPLA -> AC: tryb SUPLA=%d heat=%d cool=%d (komenda #%u)\n", mode, heat, cool, (unsigned)c.id);
@@ -252,7 +255,7 @@ static void syncTick() {
     return;
   }
 
-  bool waiting = (doneId < gQueuedId) && (millis() - gQueuedAtMs < CMD_TIMEOUT_MS);
+  bool waiting = (doneId != gQueuedId) && (millis() - gQueuedAtMs < CMD_TIMEOUT_MS);
 
   if (mode != gSupMode || heat != gSupHeat || cool != gSupCool) {  // zmiana po stronie SUPLA
     // Nastawy tylko w pełnych stopniach (kierunek zmiany decyduje o zaokrągleniu)
@@ -262,7 +265,7 @@ static void syncTick() {
     if (nc != cool) hvac->setTemperatureSetpointCool(nc);
     if (nh != heat || nc != cool) readSupla(mode, heat, cool);  // HvacBase mógł skorygować drugą nastawę
     gSupMode = mode; gSupHeat = heat; gSupCool = cool;
-    pushToAc(mode, heat, cool, s, doneId < gQueuedId);
+    pushToAc(mode, heat, cool, s, !online || doneId != gQueuedId);
     return;
   }
 
@@ -273,16 +276,6 @@ static void syncTick() {
 }
 
 // ---------------- setup / loop ----------------
-static size_t hexToBytes(const char *hex, uint8_t *out, size_t cap) {
-  size_t n = strlen(hex) / 2;
-  if (n > cap) return 0;
-  for (size_t i = 0; i < n; i++) {
-    char b[3] = {hex[2 * i], hex[2 * i + 1], 0};
-    out[i] = (uint8_t)strtoul(b, nullptr, 16);
-  }
-  return n;
-}
-
 void setup() {
   Serial.begin(115200);
 
@@ -324,16 +317,22 @@ void setup() {
   // Klient Midea
   gAc.setBeep(true);  // klimatyzator ma pikać po komendzie z aplikacji, tak jak po pilocie
   configTime(0, 0, "pool.ntp.org");
-  uint8_t token[128], key[64];
-  size_t tl = hexToBytes(AC_TOKEN_HEX, token, sizeof(token));
-  size_t kl = hexToBytes(AC_KEY_HEX, key, sizeof(key));
+  uint8_t token[64], key[32];
   IPAddress ip;
-  ip.fromString(AC_IP);
-  if (!gLan.begin(ip, AC_PORT, AC_ID, token, tl, key, kl)) {
-    Serial.printf("Zla dlugosc token/key: token=%u B, key=%u B (oczekiwane 64 i 32)\n", (unsigned)tl, (unsigned)kl);
+  if (!ip.fromString(AC_IP)) {
+    Serial.println("[ac] Niepoprawny adres AC_IP");
+  } else if (!acconfig::decodeHex(AC_TOKEN_HEX, token) || !acconfig::decodeHex(AC_KEY_HEX, key) ||
+             !gLan.begin(ip, AC_PORT, AC_ID, token, sizeof(token), key, sizeof(key))) {
+    Serial.println("[ac] Oczekiwano 128 znakow HEX dla tokena i 64 dla klucza");
   } else {
     gMutex = xSemaphoreCreateMutex();
-    xTaskCreate(acTask, "midea", 10240, nullptr, 1, nullptr);
+    if (!gMutex) {
+      Serial.println("[ac] Nie udalo sie utworzyc mutexu");
+    } else if (xTaskCreate(acTask, "midea", 10240, nullptr, 1, nullptr) != pdPASS) {
+      vSemaphoreDelete(gMutex);
+      gMutex = nullptr;
+      Serial.println("[ac] Nie udalo sie uruchomic zadania");
+    }
   }
 
   SuplaDevice.begin(21);  // termostat wymaga protokołu >= 21

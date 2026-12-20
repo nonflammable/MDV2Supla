@@ -1,4 +1,5 @@
 #include "MideaAcClient.h"
+#include "AcTimeout.h"
 
 static const uint32_t REAUTH_AFTER_MS = 11UL * 60UL * 60UL * 1000UL;  // klucz lokalny wygasa po 12 h
 
@@ -16,7 +17,8 @@ bool MideaAcClient::exchange(const uint8_t *frame, size_t len) {
     // Wyrzuć ewentualne niezamawiane ramki, zanim wyślemy zapytanie
     uint8_t buf[256];
     size_t n;
-    while (_lan.receiveFrame(buf, sizeof(buf), n, 20)) {
+    const uint32_t drainStart = millis();
+    while (millis() - drainStart < 100 && _lan.receiveFrame(buf, sizeof(buf), n, 20)) {
     }
     if (!_lan.authenticated()) continue;
 
@@ -26,9 +28,11 @@ bool MideaAcClient::exchange(const uint8_t *frame, size_t len) {
     }
 
     bool got = false;
-    uint32_t deadline = millis() + 4000;
-    while (millis() < deadline && _lan.authenticated()) {
-      uint32_t wait = got ? 250 : (deadline - millis());
+    const uint32_t start = millis();
+    while (_lan.authenticated()) {
+      uint32_t wait = midea::remainingMs(start, millis(), 4000);
+      if (!wait) break;
+      if (got && wait > 250) wait = 250;
       if (!_lan.receiveFrame(buf, sizeof(buf), n, wait)) {
         if (got) break;
         continue;

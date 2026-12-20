@@ -1,4 +1,5 @@
 #include "MideaLan.h"
+#include "AcTimeout.h"
 
 #include <esp_random.h>
 #include <mbedtls/aes.h>
@@ -94,7 +95,6 @@ void MideaLan::disconnect() {
 }
 
 bool MideaLan::writeAll(const uint8_t *buf, size_t n) {
-  dbgHex("tx", buf, n);
   size_t w = _client.write(buf, n);
   return w == n;
 }
@@ -103,13 +103,16 @@ bool MideaLan::readExact(uint8_t *buf, size_t n, uint32_t timeoutMs) {
   uint32_t start = millis();
   size_t got = 0;
   while (got < n) {
-    if (!_client.connected() && !_client.available()) return false;
+    if (millis() - start >= timeoutMs) return false;
+    if (!_client.connected() && !_client.available()) {
+      disconnect();
+      return false;
+    }
     int avail = _client.available();
     if (avail > 0) {
       int r = _client.read(buf + got, n - got);
       if (r > 0) got += r;
     } else {
-      if (millis() - start > timeoutMs) return false;
       delay(2);
     }
   }
@@ -122,7 +125,7 @@ bool MideaLan::receiveV3Packet(uint8_t *out, size_t cap, size_t &len, uint32_t t
   uint8_t b;
   bool have83 = false;
   while (true) {
-    uint32_t left = timeoutMs > (millis() - start) ? timeoutMs - (millis() - start) : 0;
+    uint32_t left = midea::remainingMs(start, millis(), timeoutMs);
     if (!readExact(&b, 1, left)) return false;
     if (have83 && b == 0x70) break;
     have83 = (b == 0x83);
@@ -143,10 +146,11 @@ bool MideaLan::receiveV3Packet(uint8_t *out, size_t cap, size_t &len, uint32_t t
 
 // ---------- V2 (5A5A) ----------
 size_t MideaLan::encodeV2(const uint8_t *frame, size_t len, uint8_t *out, size_t cap) {
+  if (len >= 256) return 0;
   size_t pad = 16 - (len % 16);  // PKCS7: zawsze dopełnienie 1..16
   size_t encLen = len + pad;
   size_t total = 40 + encLen + 16;
-  if (cap < total || encLen > 256) return 0;
+  if (cap < total) return 0;
 
   uint8_t plain[256];
   memcpy(plain, frame, len);
@@ -339,6 +343,7 @@ bool MideaLan::sendFrame(const uint8_t *frame, size_t len) {
   uint8_t v3[MAX_PACKET];
   size_t n3 = encodeV3Request(v2, n2, v3, sizeof(v3));
   if (!n3) return false;
+  dbgHex("tx", v3, n3);  // Nie loguj pakietu handshake z tokenem.
   bool ok = writeAll(v3, n3);
   _packetId = (_packetId + 1) & 0xFFF;
   return ok;

@@ -62,7 +62,7 @@ inline bool isSet(int v) { return v > -27000; }  // INT16_MIN itp. = brak warto�
 // większa niż poprzednia -> w górę, mniejsza -> w dół (inaczej nie dałoby się ruszyć z miejsca).
 // Wartości w setnych °C.
 inline int wholeDegree(int newV, int prevV) {
-  if (!isSet(newV) || newV % 100 == 0) return newV;
+  if (newV == prevV || !isSet(newV) || newV % 100 == 0) return newV;
   int base = (newV / 100) * 100;
   return (!isSet(prevV) || newV > prevV) ? base + 100 : base;
 }

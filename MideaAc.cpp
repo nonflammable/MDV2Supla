@@ -165,7 +165,7 @@ static bool parseTemperature(uint8_t data, float decimals, bool fahrenheit, floa
 
 bool parseStateFrame(const uint8_t *frame, size_t len, AcState &out) {
   if (len < HEADER_LEN + 3) return false;
-  if (frame[0] != 0xAA) return false;
+  if (frame[0] != 0xAA || frame[1] != len - 1) return false;
   if (frame[len - 1] != frameChecksum(frame + 1, len - 2)) return false;
   if (frame[2] != DEVICE_TYPE_AC) return false;
   if (frame[10] != 0xC0) return false;  // ResponseId::STATE
